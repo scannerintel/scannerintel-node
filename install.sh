@@ -70,9 +70,7 @@ echo ""
 # 1. System dependencies (without ffmpeg — we install a static binary)
 (
     apt-get update -qq >> "$LOG" 2>&1
-    apt-get install -y -qq rtl-sdr python3 python3-pip python3-yaml curl jq bc xz-utils >> "$LOG" 2>&1
-    pip3 install requests --quiet --break-system-packages >> "$LOG" 2>&1 || \
-        apt-get install -y -qq python3-requests >> "$LOG" 2>&1
+    apt-get install -y -qq rtl-sdr python3 python3-yaml python3-requests curl jq bc xz-utils >> "$LOG" 2>&1
 ) &
 spinner "Installing dependencies..."
 
@@ -110,15 +108,23 @@ else
     printf "  ⚠  No RTL-SDR devices detected (check USB connection)\n"
 fi
 
+# The RTL-SDR Blog V4 needs driver version 2 or newer
+RTL_VERSION=$(dpkg-query -W -f '${Version}' rtl-sdr 2>/dev/null || true)
+if echo "$RTL_DEVICES" | grep -q "Blog V4" && dpkg --compare-versions "${RTL_VERSION:-0}" lt 2; then
+    printf "  ⚠  The RTL-SDR Blog V4 needs a newer driver than this system has (%s).\n" "$RTL_VERSION"
+    printf "     It will hear little or nothing. Use Raspberry Pi OS / Debian 13 or newer.\n"
+fi
+
 # 4. Download node files
 (
+    set -e
     mkdir -p "$INSTALL_DIR" >> "$LOG" 2>&1
     mkdir -p "$CONFIG_DIR" >> "$LOG" 2>&1
     for f in main.py uploader.py streamer.py calibrate.py config.py logger.py; do
-        curl -sSL "$REPO/node/$f" -o "$INSTALL_DIR/$f" >> "$LOG" 2>&1
+        curl -fsSL "$REPO/node/$f" -o "$INSTALL_DIR/$f" >> "$LOG" 2>&1
     done
     # Also grab update.sh
-    curl -sSL "$REPO/update.sh" -o "$INSTALL_DIR/update.sh" >> "$LOG" 2>&1
+    curl -fsSL "$REPO/update.sh" -o "$INSTALL_DIR/update.sh" >> "$LOG" 2>&1
     chmod +x "$INSTALL_DIR/update.sh" >> "$LOG" 2>&1
 ) &
 spinner "Downloading node software..."
@@ -144,7 +150,8 @@ spinner "Setting up service user..."
 
 # 7. Systemd service
 (
-    curl -sSL "$REPO/scannerintel-node.service" \
+    set -e
+    curl -fsSL "$REPO/scannerintel-node.service" \
         -o /etc/systemd/system/scannerintel-node.service >> "$LOG" 2>&1
     systemctl daemon-reload >> "$LOG" 2>&1
 ) &
@@ -265,15 +272,13 @@ CFGEOF
 
     if [ -n "$EMAIL" ]; then
         echo "" >> "$CONFIG_DIR/config.yml"
-        echo "email: ${EMAIL}" >> "$CONFIG_DIR/config.yml"
+        echo "email: $(jq -Rn --arg v "$EMAIL" '$v')" >> "$CONFIG_DIR/config.yml"
     fi
 
     cat >> "$CONFIG_DIR/config.yml" << CFGEOF
 
 node:
   device_index: ${DEVICE_INDEX}
-  gain: 49
-  sample_rate: 48000
   bias_tee: false
   location:
 CFGEOF
@@ -287,10 +292,14 @@ CFGEOF
     fi
 
     if [ -n "$LOCATION_DESC" ]; then
-        echo "    description: \"${LOCATION_DESC}\"" >> "$CONFIG_DIR/config.yml"
+        echo "    description: $(jq -Rn --arg v "$LOCATION_DESC" '$v')" >> "$CONFIG_DIR/config.yml"
     else
         echo "    description: null" >> "$CONFIG_DIR/config.yml"
     fi
+
+    # The config holds an address and email: only root and the node may read it
+    chown root:"$SERVICE_USER" "$CONFIG_DIR/config.yml"
+    chmod 640 "$CONFIG_DIR/config.yml"
 ) &
 spinner "Writing configuration..."
 
@@ -322,7 +331,8 @@ else
 fi
 
 # Build registration JSON
-REG_JSON="{\"hardware_fingerprint\":\"${HW_FINGERPRINT}\",\"software_version\":\"1.0.0\",\"platform\":\"linux_${ARCH}\"}"
+NODE_VERSION=$(grep -oP "^VERSION = '\K[0-9.]+" "$INSTALL_DIR/config.py" 2>/dev/null || echo "unknown")
+REG_JSON="{\"hardware_fingerprint\":\"${HW_FINGERPRINT}\",\"software_version\":\"${NODE_VERSION}\",\"platform\":\"linux_${ARCH}\"}"
 
 if [ -n "$EMAIL" ]; then
     REG_JSON=$(echo "$REG_JSON" | jq --arg e "$EMAIL" '. + {email: $e}')
@@ -351,6 +361,17 @@ NODE_ID=$(echo "$REG_RESP" | jq -r '.device_id // empty' 2>/dev/null || true)
 FACILITY_NAME=$(echo "$REG_RESP" | jq -r '.assigned_facility.facility_name // empty' 2>/dev/null || true)
 FACILITY_FREQ=$(echo "$REG_RESP" | jq -r '.assigned_facility.frequency_hz // empty' 2>/dev/null || true)
 FACILITY_MOD=$(echo "$REG_RESP" | jq -r '.assigned_facility.modulation // "am"' 2>/dev/null || true)
+
+# ---------------------------------------------------------------------------
+# Start now and on every boot
+# ---------------------------------------------------------------------------
+
+(
+    set -e
+    systemctl enable scannerintel-node >> "$LOG" 2>&1
+    systemctl restart scannerintel-node >> "$LOG" 2>&1
+) &
+spinner "Starting the node..."
 
 # ---------------------------------------------------------------------------
 # Summary
@@ -383,7 +404,6 @@ else
 fi
 
 echo ""
-echo "  Start:     sudo systemctl enable --now scannerintel-node"
 echo "  Logs:      journalctl -u scannerintel-node -f"
 echo "  Update:    sudo bash $INSTALL_DIR/update.sh"
 echo ""

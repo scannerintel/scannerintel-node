@@ -48,21 +48,30 @@ if [ -f "$INSTALL_DIR/main.py" ]; then
     OLD_VERSION=$(grep -oP "Node v\K[0-9.]+" "$INSTALL_DIR/main.py" 2>/dev/null || echo "unknown")
 fi
 
-# Download node files
+# Everything is downloaded before anything is replaced, so a failed download
+# leaves the working version in place.
+NEW=$(mktemp -d)
+trap 'rm -rf "$NEW"' EXIT
 (
+    set -e
     for f in main.py uploader.py streamer.py calibrate.py config.py logger.py; do
-        curl -sSL "$REPO/node/$f" -o "$INSTALL_DIR/$f" >> "$LOG" 2>&1
+        curl -fsSL "$REPO/node/$f" -o "$NEW/$f" >> "$LOG" 2>&1
+    done
+    for f in install.sh update.sh requirements.txt scannerintel-node.service; do
+        curl -fsSL "$REPO/$f" -o "$NEW/$f" >> "$LOG" 2>&1
     done
 ) &
 spinner "Downloading latest node files..."
 
-# Download root files
+# mv swaps each file in one step, which also keeps this running script intact
 (
-    curl -sSL "$REPO/install.sh" -o "$INSTALL_DIR/install.sh" >> "$LOG" 2>&1
-    curl -sSL "$REPO/update.sh" -o "$INSTALL_DIR/update.sh" >> "$LOG" 2>&1
-    curl -sSL "$REPO/requirements.txt" -o "$INSTALL_DIR/requirements.txt" >> "$LOG" 2>&1
-    curl -sSL "$REPO/scannerintel-node.service" \
-        -o /etc/systemd/system/scannerintel-node.service >> "$LOG" 2>&1
+    set -e
+    chmod 644 "$NEW"/*
+    chmod 755 "$NEW/update.sh"
+    mv "$NEW/scannerintel-node.service" /etc/systemd/system/scannerintel-node.service
+    mv "$NEW"/* "$INSTALL_DIR/"
+    chown root:scannerintel /etc/scannerintel/config.yml >> "$LOG" 2>&1
+    chmod 640 /etc/scannerintel/config.yml >> "$LOG" 2>&1
     systemctl daemon-reload >> "$LOG" 2>&1
 ) &
 spinner "Updating service files..."
@@ -79,9 +88,10 @@ if [ -f "$INSTALL_DIR/main.py" ]; then
     NEW_VERSION=$(grep -oP "Node v\K[0-9.]+" "$INSTALL_DIR/main.py" 2>/dev/null || echo "unknown")
 fi
 
-# Restart service if running
+# Restart the service if it is running, or if it had given up after errors
 echo ""
-if systemctl is-active --quiet scannerintel-node 2>/dev/null; then
+if systemctl is-active --quiet scannerintel-node 2>/dev/null || \
+        systemctl is-failed --quiet scannerintel-node 2>/dev/null; then
     (
         systemctl restart scannerintel-node >> "$LOG" 2>&1
     ) &

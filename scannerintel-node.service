@@ -2,14 +2,17 @@
 Description=ScannerIntel Node Client
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=5
+# Keep trying for as long as it takes, for example through a long internet outage
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=scannerintel
+# Creates /var/lib/scannerintel for the node's saved state
+StateDirectory=scannerintel
+StateDirectoryMode=0700
 ExecStart=/usr/local/bin/scannerintel-node --config /etc/scannerintel/config.yml
-Restart=on-failure
+Restart=always
 RestartSec=10
 StandardOutput=journal
 StandardError=journal

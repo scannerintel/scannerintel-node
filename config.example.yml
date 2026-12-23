@@ -1,27 +1,21 @@
 # ScannerIntel Node Configuration
 # Copy to config.yml and fill in your details.
 #
-# Your API key and monitoring frequency are assigned automatically
-# by the server when the node registers. You do NOT configure
-# frequencies here -- the server picks the best coverage gap near you.
-#
-# Gain and squelch are set by auto-calibration on first startup.
-# To recalibrate: scannerintel-node --calibrate
-#
-# State is stored in ~/.scannerintel/state.json.
+# The server assigns the frequency and gives the node its key when it registers,
+# so neither is set here. Gain and squelch are measured on the first start.
 
 server:
   url: https://api.scannerintel.com
 
-# Optional: link this node to your ScannerIntel account for free premium
+# Optional: link this node to your ScannerIntel account
 # email: you@example.com
 
 node:
-  device_index: 0           # RTL-SDR device index (run rtl_test to find yours)
-  gain: 49                  # max gain -- auto-calibration overrides this
-  sample_rate: 48000        # audio sample rate in Hz
-  bias_tee: false           # enable bias tee for active antennas
+  device_index: 0           # which radio to use (run rtl_test to list them)
+  bias_tee: false           # power an antenna amplifier through the cable
+  # fixed_gain: 30          # skip the gain measurement and use this (0-50 dB)
+  # fixed_squelch: 0        # skip the squelch measurement (0 = always open)
   location:
-    lat: null               # optional: your latitude (shown on coverage map)
+    lat: null               # optional: your latitude, used to pick a frequency
     lon: null               # optional: your longitude
     description: null       # optional: "rooftop near CVG airport"

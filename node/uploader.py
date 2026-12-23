@@ -1,13 +1,14 @@
-import re
-import requests
-import json
-import os
 import platform
+import re
 from dataclasses import dataclass
-from typing import Optional, List, Dict
+from typing import Optional
 
+import requests
 
-STATE_FILE = os.path.expanduser('~/.scannerintel/state.json')
+from config import VERSION, update_state
+from logger import StructuredLogger, get_logger
+
+log = get_logger('uploader')
 
 # Only allow safe characters in stream keys
 _STREAM_KEY_PATTERN = re.compile(r'^[a-zA-Z0-9_\-]+$')
@@ -34,7 +35,7 @@ class Uploader:
         self.state: Optional[NodeState] = None
         self.session = requests.Session()
         self.session.headers.update({
-            'User-Agent': 'scannerintel-node/1.0.0',
+            'User-Agent': f'scannerintel-node/{VERSION}',
         })
 
     def register(self, hardware_fingerprint: str,
@@ -45,7 +46,7 @@ class Uploader:
         """Register node with ScannerIntel API. Idempotent -- safe to call on every startup."""
         payload = {
             'hardware_fingerprint': hardware_fingerprint,
-            'software_version': '1.0.0',
+            'software_version': VERSION,
             'platform': self._get_platform(),
         }
         if email:
@@ -74,7 +75,7 @@ class Uploader:
             facility = AssignedFacility(
                 frequency_hz=af.get('frequency_hz'),
                 stream_key=stream_key,
-                modulation=af.get('modulation', 'am'),
+                modulation=af.get('modulation', 'am').lower(),
                 name=af.get('facility_name'),
             )
 
@@ -83,13 +84,17 @@ class Uploader:
             api_key=data['api_key'],
             facility=facility,
         )
-        self._save_state(state)
         self.state = state
+        try:
+            update_state(device_id=state.device_id, api_key=state.api_key)
+        except OSError as e:
+            # Not needed to run: the server hands out both again next time
+            log.warning("Could not save node state", error=str(e))
         return state
 
-    def upload_segment(self, stream_key: str, segment_index: int,
-                       segment_bytes: bytes, duration_ms: int) -> dict:
-        """Upload an HLS segment. Returns dict with 'ok' bool and 'error' string on failure."""
+    def upload_segment(self, stream_key: str, segment_bytes: bytes,
+                       duration_ms: int) -> dict:
+        """Upload an HLS segment. Returns 'ok', plus 'error' and 'status' on failure."""
         if not self.state:
             raise RuntimeError("Node not registered. Call register() first.")
 
@@ -97,10 +102,7 @@ class Uploader:
             resp = self.session.post(
                 f'{self.server_url}/api/v1/stream/{stream_key}/segment',
                 headers={'Authorization': f'Bearer {self.state.api_key}'},
-                data={
-                    'segment_index': str(segment_index),
-                    'duration_ms': str(duration_ms),
-                },
+                data={'duration_ms': str(duration_ms)},
                 files={
                     'segment': ('segment.ts', segment_bytes, 'video/mp2t'),
                 },
@@ -113,7 +115,8 @@ class Uploader:
                 body = resp.json()
             except Exception:
                 body = resp.text[:200]
-            return {'ok': False, 'error': f'HTTP {resp.status_code}: {body}'}
+            return {'ok': False, 'status': resp.status_code,
+                    'error': f'HTTP {resp.status_code}: {body}'}
 
         except requests.exceptions.ConnectionError as e:
             return {'ok': False, 'error': f'connection failed: {e}'}
@@ -141,7 +144,6 @@ class Uploader:
 
     def _ship_logs(self):
         """Send buffered log entries to the server."""
-        from logger import StructuredLogger
         entries = StructuredLogger.drain()
         if not entries or not self.state:
             return
@@ -154,24 +156,6 @@ class Uploader:
             )
         except Exception:
             pass  # Best-effort — don't crash if log shipping fails
-
-    def _load_state(self) -> Optional[NodeState]:
-        try:
-            with open(STATE_FILE) as f:
-                data = json.load(f)
-                return NodeState(**data)
-        except Exception:
-            return None
-
-    def _save_state(self, state: NodeState):
-        state_dir = os.path.dirname(STATE_FILE)
-        os.makedirs(state_dir, mode=0o700, exist_ok=True)
-        fd = os.open(STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w') as f:
-            json.dump({
-                'device_id': state.device_id,
-                'api_key': state.api_key,
-            }, f)
 
     def _get_platform(self) -> str:
         machine = platform.machine()
