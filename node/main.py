@@ -5,28 +5,35 @@ Captures radio audio and sends it to the ScannerIntel contributor network.
 https://scannerintel.com/contribute
 """
 
-import sys
-import os
-import hashlib
-import platform
 import argparse
+import hashlib
+import os
+import platform
+import signal
+import sys
+import threading
 import time
 from typing import Optional
 
 # Allow imports from the node package directory
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from config import load_config, Config
-from uploader import Uploader
+from calibrate import CalibrationError, Calibrator
+from config import Config, load_config
 from streamer import Streamer
-from calibrate import Calibrator
+from uploader import AssignedFacility, NodeState, Uploader
 from logger import get_logger
 
 log = get_logger('main')
 
+RETRY_SECONDS = 5               # first wait after a failure, doubled each time
+MAX_RETRY_SECONDS = 300
+NO_ASSIGNMENT_SECONDS = 900     # how often to ask again when nothing needs covering
+STABLE_SECONDS = 300            # a run this long clears earlier failures
+
 BANNER = """
 ╔═══════════════════════════════════════╗
-║       ScannerIntel Node v1.0.0        ║
+║       ScannerIntel Node v1.1.0        ║
 ║   https://scannerintel.com/contribute ║
 ╚═══════════════════════════════════════╝
 """
@@ -70,117 +77,142 @@ def get_hardware_fingerprint() -> str:
     return hashlib.sha256(fingerprint.encode()).hexdigest()
 
 
+def register(config: Config, uploader: Uploader, fingerprint: str,
+             stop: threading.Event, attempts: Optional[int] = None) -> Optional[NodeState]:
+    """Register with the server, retrying until it works, `stop` is set or attempts run out."""
+    location = config.node.location
+    delay = RETRY_SECONDS
+    attempt = 0
+    while not stop.is_set():
+        attempt += 1
+        try:
+            state = uploader.register(
+                hardware_fingerprint=fingerprint,
+                email=config.email,
+                lat=location.lat,
+                lon=location.lon,
+                description=location.description,
+            )
+            log.info("Node registered", device_id=state.device_id)
+            return state
+        except Exception as e:
+            if attempts and attempt >= attempts:
+                raise
+            log.warning("Registration failed, retrying",
+                        attempt=attempt, delay=delay, error=str(e))
+        stop.wait(delay)
+        delay = min(delay * 2, MAX_RETRY_SECONDS)
+    return None
+
+
+def make_calibrator(config: Config, facility: AssignedFacility,
+                    stop: threading.Event) -> Calibrator:
+    return Calibrator(
+        device_index=config.node.device_index,
+        frequency_hz=facility.frequency_hz,
+        modulation=facility.modulation,
+        bias_tee=config.node.bias_tee,
+        fixed_gain=config.node.fixed_gain,
+        fixed_squelch=config.node.fixed_squelch,
+        stop=stop,
+    )
+
+
+def run_node(config: Config, uploader: Uploader, fingerprint: str, stop: threading.Event):
+    """Register, calibrate and stream, starting over whenever something fails."""
+    failures = 0
+    while not stop.is_set():
+        state = register(config, uploader, fingerprint, stop)
+        if state is None:
+            return
+        facility = state.facility
+        if not facility:
+            log.info("No frequency needs covering here right now, will ask again later")
+            stop.wait(NO_ASSIGNMENT_SECONDS)
+            continue
+
+        log.info("Assigned", name=facility.name, modulation=facility.modulation,
+                 frequency_mhz=f"{facility.frequency_hz / 1e6:.3f}")
+        started = time.monotonic()
+        try:
+            levels = make_calibrator(config, facility, stop).levels()
+        except (CalibrationError, OSError) as e:
+            if stop.is_set():
+                return
+            log.error("Radio is not working, will try again", error=str(e))
+        else:
+            reason = Streamer(
+                stream_key=facility.stream_key,
+                frequency_hz=facility.frequency_hz,
+                modulation=facility.modulation,
+                device_index=config.node.device_index,
+                gain=levels.gain,
+                squelch=levels.squelch,
+                bias_tee=config.node.bias_tee,
+                uploader=uploader,
+            ).run(stop)
+            if reason == 'stopped':
+                return
+
+        failures = 1 if time.monotonic() - started > STABLE_SECONDS else failures + 1
+        stop.wait(min(RETRY_SECONDS * 2 ** (failures - 1), MAX_RETRY_SECONDS))
+
+
+def check_setup(config: Config, uploader: Uploader, fingerprint: str,
+                stop: threading.Event, recalibrate: bool) -> int:
+    """--test and --calibrate: one pass with plain messages. Returns an exit code."""
+    try:
+        state = register(config, uploader, fingerprint, stop, attempts=3)
+    except Exception as e:
+        print(f"Could not register with {config.server.url}: {e}")
+        return 1
+    if state is None:
+        return 1
+    if not state.facility:
+        print("Registered, but no frequency needs covering in your area right now.")
+        return 0
+    facility = state.facility
+    print(f"Assigned: {facility.name or 'unnamed'}, "
+          f"{facility.frequency_hz / 1e6:.3f} MHz {facility.modulation.upper()}")
+    try:
+        levels = make_calibrator(config, facility, stop).levels(force=recalibrate)
+    except (CalibrationError, OSError) as e:
+        print(f"Radio problem: {e}")
+        print("If the node service is running it is already using the radio. "
+              "Stop it first: sudo systemctl stop scannerintel-node")
+        return 1
+    print(f"Gain: {levels.gain}  Squelch: {levels.squelch}")
+    return 0
+
+
 def main():
     print(BANNER)
 
     parser = argparse.ArgumentParser(description='ScannerIntel Node Client')
     parser.add_argument('--config', help='Path to config.yml')
     parser.add_argument('--test', action='store_true',
-                        help='Test hardware and registration, then exit')
+                        help='Check registration and the radio, then exit')
     parser.add_argument('--calibrate', action='store_true',
-                        help='Force recalibration of gain and squelch, then exit')
+                        help='Measure gain and squelch again, then exit')
     args = parser.parse_args()
 
-    # Load config
     try:
         config = load_config(args.config)
-    except FileNotFoundError as e:
-        print(f"ERROR: {e}")
-        sys.exit(1)
-    except ValueError as e:
+    except (FileNotFoundError, ValueError) as e:
         print(f"CONFIG ERROR: {e}")
         sys.exit(1)
 
-    # Initialize uploader and register node
-    uploader = Uploader(server_url=config.server.url)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
 
+    uploader = Uploader(server_url=config.server.url)
     fingerprint = get_hardware_fingerprint()
 
-    log.info("Registering node with ScannerIntel")
-    max_retries = 5
-    for attempt in range(1, max_retries + 1):
-        try:
-            state = uploader.register(
-                hardware_fingerprint=fingerprint,
-                email=config.email,
-                lat=config.node.location.lat,
-                lon=config.node.location.lon,
-                description=config.node.location.description,
-            )
-            log.info("Node registered", device_id=state.device_id)
-            break
-        except Exception as e:
-            if attempt == max_retries:
-                log.error("Registration failed after retries", error=str(e))
-                sys.exit(1)
-            delay = min(2 ** attempt, 60)
-            log.warning("Registration failed, retrying",
-                        attempt=attempt, delay=delay, error=str(e))
-            time.sleep(delay)
+    if args.test or args.calibrate:
+        sys.exit(check_setup(config, uploader, fingerprint, stop, recalibrate=args.calibrate))
 
-    # Check if server assigned a facility
-    if not state.facility:
-        print("\nNo coverage gaps in your area right now.")
-        print("Check back later or visit https://scannerintel.com/contribute")
-        sys.exit(0)
-
-    facility = state.facility
-    freq_mhz = facility.frequency_hz / 1e6
-    facility_label = facility.name or f"{freq_mhz:.3f} MHz"
-
-    print(f"\nAssigned: {facility_label} {freq_mhz:.3f} MHz "
-          f"{facility.modulation.upper()}")
-
-    # Calibration
-    calibrator = Calibrator(
-        device_index=config.node.device_index,
-        frequency_hz=facility.frequency_hz,
-        modulation=facility.modulation,
-        bias_tee=config.node.bias_tee,
-    )
-
-    if args.calibrate:
-        calibrator.run()
-        sys.exit(0)
-
-    # Load existing calibration or run it
-    cal = Calibrator.load_calibration()
-    if cal:
-        gain, squelch = cal
-        log.info("Using saved calibration",
-                 gain=gain, squelch=f"{squelch:.1f}")
-    else:
-        log.info("No calibration data found, running calibration")
-        gain, squelch = calibrator.run()
-
-    # Test mode -- exit after registration + calibration
-    if args.test:
-        log.info("Test mode -- registration and calibration OK",
-                 facility=facility_label,
-                 frequency_mhz=f"{freq_mhz:.3f}",
-                 modulation=facility.modulation,
-                 gain=gain,
-                 squelch=f"{squelch:.1f}")
-        sys.exit(0)
-
-    print(f"\n  Streaming to: {config.server.url}")
-    print(f"  Gain: {gain}  Squelch: {squelch:.1f} dBm")
-    print(f"  Press Ctrl+C to stop\n")
-
-    # Start streaming
-    streamer = Streamer(
-        stream_key=facility.stream_key,
-        frequency_hz=facility.frequency_hz,
-        modulation=facility.modulation,
-        device_index=config.node.device_index,
-        gain=gain,
-        server_url=config.server.url,
-        api_key=state.api_key,
-        uploader=uploader,
-    )
-
-    streamer.run()
-
+    run_node(config, uploader, fingerprint, stop)
     log.info("Node stopped")
 
 
