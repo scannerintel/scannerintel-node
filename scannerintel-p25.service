@@ -1,0 +1,26 @@
+[Unit]
+Description=Trunk Recorder for the ScannerIntel node (P25 mode)
+After=docker.service
+Wants=docker.service
+# Stops and restarts together with the node
+PartOf=scannerintel-node.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/scannerintel-node/run_p25.py
+# Creates /run/scannerintel-p25, where the node reads Trunk Recorder's log
+RuntimeDirectory=scannerintel-p25
+RuntimeDirectoryMode=0755
+# Signal only run_p25.py, which then stops the container. It is not a process of this
+# service, so if run_p25.py could not stop it, ExecStopPost does.
+KillMode=mixed
+ExecStopPost=-/usr/bin/docker rm -f scannerintel-p25
+Restart=always
+RestartSec=10
+SyslogIdentifier=scannerintel-p25
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=scannerintel-node.service

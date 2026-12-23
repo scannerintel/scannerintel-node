@@ -1,3 +1,5 @@
+import json
+import os
 import platform
 import re
 from dataclasses import dataclass
@@ -27,12 +29,15 @@ class NodeState:
     device_id: str
     api_key: str
     facility: Optional[AssignedFacility] = None
+    radio_system: Optional[dict] = None         # P25 nodes only
+    radio_system_error: Optional[str] = None
 
 
 class Uploader:
     def __init__(self, server_url: str):
         self.server_url = server_url.rstrip('/')
         self.state: Optional[NodeState] = None
+        self.radio_system_version: Optional[str] = None     # from the last heartbeat
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': f'scannerintel-node/{VERSION}',
@@ -42,7 +47,8 @@ class Uploader:
                  email: Optional[str] = None,
                  lat: Optional[float] = None,
                  lon: Optional[float] = None,
-                 description: Optional[str] = None) -> NodeState:
+                 description: Optional[str] = None,
+                 radio: Optional[dict] = None) -> NodeState:
         """Register node with ScannerIntel API. Idempotent -- safe to call on every startup."""
         payload = {
             'hardware_fingerprint': hardware_fingerprint,
@@ -56,6 +62,8 @@ class Uploader:
             payload['longitude'] = lon
         if description:
             payload['location_description'] = description
+        if radio:
+            payload.update(radio)
 
         resp = self.session.post(
             f'{self.server_url}/api/v1/nodes/register',
@@ -83,6 +91,8 @@ class Uploader:
             device_id=data['device_id'],
             api_key=data['api_key'],
             facility=facility,
+            radio_system=data.get('radio_system'),
+            radio_system_error=data.get('radio_system_error'),
         )
         self.state = state
         try:
@@ -125,6 +135,42 @@ class Uploader:
         except Exception as e:
             return {'ok': False, 'error': f'unexpected: {e}'}
 
+    def upload_call(self, details: dict, audio_path: str) -> tuple:
+        """Upload one P25 call. Returns (HTTP status or None, answer)."""
+        try:
+            with open(audio_path, 'rb') as f:
+                audio = f.read()
+        except OSError as e:
+            return 400, {'message': f'audio cannot be read: {e}'}
+        m4a = audio_path.endswith('.m4a')
+        return self._send('POST', '/api/v1/ingest/call',
+                          data={'call': json.dumps(details)},
+                          files={'audio': ('call' + os.path.splitext(audio_path)[1], audio,
+                                           'audio/mp4' if m4a else 'audio/wav')})
+
+    def report_talkgroups(self, report: dict) -> tuple:
+        """Report what a P25 node hears. Returns (HTTP status or None, answer)."""
+        return self._send('POST', '/api/v1/nodes/talkgroups', json=report)
+
+    def fetch_radio_system(self) -> Optional[dict]:
+        status, system = self._send('GET', '/api/v1/nodes/radio-system')
+        return system if status == 200 else None
+
+    def _send(self, method: str, path: str, **kwargs) -> tuple:
+        if not self.state:
+            raise RuntimeError("Node not registered. Call register() first.")
+        try:
+            resp = self.session.request(
+                method, self.server_url + path, timeout=30,
+                headers={'Authorization': f'Bearer {self.state.api_key}'}, **kwargs)
+        except requests.exceptions.RequestException as e:
+            return None, {'message': str(e)}
+        try:
+            answer = resp.json()
+        except ValueError:
+            answer = {}
+        return resp.status_code, answer if isinstance(answer, dict) else {}
+
     def heartbeat(self) -> bool:
         """Send a heartbeat and ship buffered logs to the server."""
         if not self.state:
@@ -138,6 +184,8 @@ class Uploader:
             )
             # Ship buffered logs after heartbeat
             self._ship_logs()
+            if resp.status_code == 200:
+                self.radio_system_version = resp.json().get('radio_system_version')
             return resp.status_code == 200
         except Exception:
             return False

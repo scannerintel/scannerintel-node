@@ -1,8 +1,8 @@
 # ScannerIntel Node Configuration
 # Copy to config.yml and fill in your details.
 #
-# The server assigns the frequency and gives the node its key when it registers,
-# so neither is set here. Gain and squelch are measured on the first start.
+# The server gives the node its key and, in analog mode, its frequency when it
+# registers, so neither is set here. Gain and squelch are measured on the first start.
 
 server:
   url: https://api.scannerintel.com
@@ -19,3 +19,14 @@ node:
     lat: null               # optional: your latitude, used to pick a frequency
     lon: null               # optional: your longitude
     description: null       # optional: "rooftop near CVG airport"
+
+# What to receive. Leave this out for one analog channel. For P25, let
+# "sudo scannerintel-node --setup" write it, because P25 needs more than this section.
+# radio:
+#   mode: p25
+#   system_id: sys_example      # a system from the list, or instead of it:
+#   system:
+#     name: Example County
+#     county: Example
+#     state: OH
+#     control_channels: [773.40625, 774.15625]     # MHz

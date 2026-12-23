@@ -120,7 +120,7 @@ fi
     set -e
     mkdir -p "$INSTALL_DIR" >> "$LOG" 2>&1
     mkdir -p "$CONFIG_DIR" >> "$LOG" 2>&1
-    for f in main.py uploader.py streamer.py calibrate.py config.py logger.py; do
+    for f in main.py uploader.py streamer.py calibrate.py config.py logger.py p25.py run_p25.py setup_radio.py; do
         curl -fsSL "$REPO/node/$f" -o "$INSTALL_DIR/$f" >> "$LOG" 2>&1
     done
     # Also grab update.sh
@@ -151,8 +151,9 @@ spinner "Setting up service user..."
 # 7. Systemd service
 (
     set -e
-    curl -fsSL "$REPO/scannerintel-node.service" \
-        -o /etc/systemd/system/scannerintel-node.service >> "$LOG" 2>&1
+    for f in scannerintel-node.service scannerintel-p25.service; do
+        curl -fsSL "$REPO/$f" -o "/etc/systemd/system/$f" >> "$LOG" 2>&1
+    done
     systemctl daemon-reload >> "$LOG" 2>&1
 ) &
 spinner "Installing systemd service..."
@@ -166,8 +167,7 @@ echo "────────────────────────�
 echo "  Node Setup"
 echo "─────────────────────────────────────────"
 echo ""
-echo "  The server assigns your monitoring frequency"
-echo "  automatically based on coverage gaps near you."
+echo "  First a few questions about this node, then what it should receive."
 echo ""
 
 # SDR device index
@@ -263,8 +263,7 @@ echo ""
 (
     cat > "$CONFIG_DIR/config.yml" << CFGEOF
 # ScannerIntel Node Configuration
-# Frequency is assigned automatically by the server.
-# Gain and squelch are set by auto-calibration on first startup.
+# To change what this node receives: sudo scannerintel-node --setup
 
 server:
   url: $API_URL
@@ -302,6 +301,23 @@ CFGEOF
     chmod 640 "$CONFIG_DIR/config.yml"
 ) &
 spinner "Writing configuration..."
+
+# ---------------------------------------------------------------------------
+# Analog channel or P25 radio system
+# ---------------------------------------------------------------------------
+
+MODE="analog"
+if ! /usr/local/bin/scannerintel-node --setup --no-restart --config "$CONFIG_DIR/config.yml" < /dev/tty; then
+    echo ""
+    echo "  This node starts with an analog channel for now."
+    echo "  To choose again later: sudo scannerintel-node --setup"
+    # Left over from an earlier installation, it would keep the dongle busy
+    systemctl disable --now scannerintel-p25 > /dev/null 2>&1 || true
+fi
+if grep -q '^  mode: p25' "$CONFIG_DIR/config.yml"; then
+    MODE="p25"
+fi
+echo ""
 
 # ---------------------------------------------------------------------------
 # Register with server
@@ -344,14 +360,17 @@ if [ -n "$LOCATION_DESC" ]; then
     REG_JSON=$(echo "$REG_JSON" | jq --arg d "$LOCATION_DESC" '. + {location_description: $d}')
 fi
 
-(
-    curl -sS -X POST \
-        -H "Content-Type: application/json" \
-        -d "$REG_JSON" \
-        "${API_URL}/api/v1/nodes/register" \
-        -o /tmp/scannerintel-reg.json >> "$LOG" 2>&1
-) &
-spinner "Registering with ScannerIntel..."
+# A P25 node registers by itself, together with its radio system
+if [ "$MODE" = "analog" ]; then
+    (
+        curl -sS -X POST \
+            -H "Content-Type: application/json" \
+            -d "$REG_JSON" \
+            "${API_URL}/api/v1/nodes/register" \
+            -o /tmp/scannerintel-reg.json >> "$LOG" 2>&1
+    ) &
+    spinner "Registering with ScannerIntel..."
+fi
 
 # Parse response
 REG_RESP=$(cat /tmp/scannerintel-reg.json 2>/dev/null || echo "{}")
@@ -389,7 +408,11 @@ else
     echo "  Node ID:   (will be assigned on first start)"
 fi
 
-if [ -n "$FACILITY_FREQ" ] && [ "$FACILITY_FREQ" != "null" ]; then
+if [ "$MODE" = "p25" ]; then
+    echo "  Receives:  P25 radio system"
+    echo "  Status:    Looking for the best tower, which takes a few minutes"
+    echo "             Check with: sudo scannerintel-node --test"
+elif [ -n "$FACILITY_FREQ" ] && [ "$FACILITY_FREQ" != "null" ]; then
     FREQ_MHZ=$(echo "scale=3; $FACILITY_FREQ / 1000000" | bc)
     MOD_UPPER=$(echo "$FACILITY_MOD" | tr '[:lower:]' '[:upper:]')
     if [ -n "$FACILITY_NAME" ] && [ "$FACILITY_NAME" != "null" ]; then
@@ -406,6 +429,7 @@ fi
 echo ""
 echo "  Logs:      journalctl -u scannerintel-node -f"
 echo "  Update:    sudo bash $INSTALL_DIR/update.sh"
+echo "  Change:    sudo scannerintel-node --setup"
 echo ""
 echo "  Thank you for contributing to ScannerIntel!"
 echo ""

@@ -117,23 +117,57 @@ class FakeServer:
         self.fail_register = 0      # how many registrations to refuse first
         self.facility = {'frequency_hz': 118975000, 'stream_key': 'abc-123',
                          'modulation': 'am', 'facility_name': 'CVG Tower'}
+        # P25
+        self.radio_system = None    # what P25 nodes are assigned
+        self.system_list = []       # what the setup can choose from
+        self.gets = []
+        self.requests = []          # bodies of the registrations
+        self.calls = []             # (details, file name, audio)
+        self.call_answers = {}      # talkgroup: status, 'queued' for all others
+        self.fail_calls = []        # status codes to return for coming calls
+        self.reports = []
+        self.report_status = 200
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
 
+            def do_GET(self):
+                outer.gets.append(self.path)
+                self.answer(200, {'radio_systems': outer.system_list} if 'radio-systems' in self.path
+                            else outer.radio_system)
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
                 status, reply = 200, {'ok': True}
-                if self.path.endswith('/register'):
+                if self.path.endswith('/heartbeat') and outer.radio_system:
+                    reply['radio_system_version'] = outer.radio_system['version']
+                elif self.path.endswith('/talkgroups'):
+                    status = outer.report_status
+                    if status == 200:
+                        outer.reports.append(json.loads(body))
+                elif self.path.endswith('/ingest/call'):
+                    if outer.fail_calls:
+                        status, reply = outer.fail_calls.pop(0), {'error': 'test', 'message': 'test'}
+                    else:
+                        details = json.loads(re.search(rb'name="call"\r\n\r\n(.*?)\r\n--', body, re.S).group(1))
+                        part = re.search(rb'filename="([^"]+)".*?\r\n\r\n(.*)\r\n--', body, re.S)
+                        outer.calls.append((details, part.group(1).decode(), part.group(2)))
+                        reply = {'received': True,
+                                 'status': outer.call_answers.get(details['tgid'], 'queued')}
+                elif self.path.endswith('/register'):
                     outer.registrations += 1
+                    outer.requests.append(json.loads(body))
                     if outer.fail_register:
                         outer.fail_register -= 1
                         status = 503
                     else:
                         reply = {'device_id': 'node_1', 'api_key': 'key%d' % outer.registrations,
                                  'assigned_facility': outer.facility}
+                        if outer.requests[-1].get('mode') == 'p25':
+                            del reply['assigned_facility']
+                            reply['radio_system'] = outer.radio_system
                 elif self.path.endswith('/segment'):
                     if outer.fail_next:
                         status = outer.fail_next.pop(0)
@@ -141,6 +175,9 @@ class FakeServer:
                         ms = int(re.search(rb'name="duration_ms"\r\n\r\n(\d+)', body).group(1))
                         start = body.find(b'video/mp2t\r\n\r\n') + 14
                         outer.segments.append((ms, body[start:body.rfind(b'\r\n--')]))
+                self.answer(status, reply)
+
+            def answer(self, status, reply):
                 data = json.dumps(reply).encode()
                 self.send_response(status)
                 self.send_header('Content-Length', str(len(data)))

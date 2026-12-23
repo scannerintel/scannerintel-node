@@ -19,7 +19,7 @@ from typing import Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from calibrate import CalibrationError, Calibrator
-from config import Config, load_config
+from config import CONFIG_PATHS, Config, load_config
 from streamer import Streamer
 from uploader import AssignedFacility, NodeState, Uploader
 from logger import get_logger
@@ -33,7 +33,7 @@ STABLE_SECONDS = 300            # a run this long clears earlier failures
 
 BANNER = """
 ╔═══════════════════════════════════════╗
-║       ScannerIntel Node v1.1.0        ║
+║       ScannerIntel Node v1.2.0        ║
 ║   https://scannerintel.com/contribute ║
 ╚═══════════════════════════════════════╝
 """
@@ -185,6 +185,39 @@ def check_setup(config: Config, uploader: Uploader, fingerprint: str,
     return 0
 
 
+def check_p25() -> int:
+    """--test in P25 mode: what the running node receives. Returns an exit code."""
+    from p25 import GOOD_RATE, load_status
+    status = load_status()
+    # A node that waits before trying again updates this every 15 minutes
+    if time.time() - status.get('updated', 0) > 1200:
+        print("The node is not running. Start it with: sudo systemctl start scannerintel-node")
+        return 1
+    print(f"Radio system: {status['system'] or 'none yet'}")
+    if status['tower']:
+        quality = 'good' if status['decode_rate'] >= GOOD_RATE else 'weak'
+        print(f"Tower: {status['tower']}, decoding {status['decode_rate']:.0f} of about 40 messages "
+              f"per second ({quality})")
+    print(f"Calls sent since the start: {status['calls_sent']}")
+    if status['low_voltage']:
+        print("The Raspberry Pi reports low voltage. Use its official power supply.")
+    if status['problem']:
+        print(f"Problem: {status['problem']}")
+        return 1
+    return 0
+
+
+def run_setup(path: Optional[str], restart: bool) -> int:
+    try:
+        from setup_radio import main as setup
+    except ImportError:
+        print("Some files are missing. Run the updater once more, then try again:\n"
+              "  sudo bash /opt/scannerintel-node/update.sh")
+        return 1
+    path = path or next((p for p in CONFIG_PATHS if os.path.exists(p)), CONFIG_PATHS[-1])
+    return setup(path, restart)
+
+
 def main():
     print(BANNER)
 
@@ -194,13 +227,27 @@ def main():
                         help='Check registration and the radio, then exit')
     parser.add_argument('--calibrate', action='store_true',
                         help='Measure gain and squelch again, then exit')
+    parser.add_argument('--setup', action='store_true',
+                        help='Choose what to receive: an analog channel or a P25 system')
+    parser.add_argument('--no-restart', action='store_true',
+                        help='With --setup: leave starting the node to the caller')
     args = parser.parse_args()
+
+    if args.setup:
+        sys.exit(run_setup(args.config, restart=not args.no_restart))
 
     try:
         config = load_config(args.config)
     except (FileNotFoundError, ValueError) as e:
         print(f"CONFIG ERROR: {e}")
         sys.exit(1)
+
+    p25 = config.radio.mode == 'p25'
+    if p25 and args.calibrate:
+        print("P25 mode sets the gain by itself.")
+        sys.exit(0)
+    if p25 and args.test:
+        sys.exit(check_p25())
 
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -212,7 +259,11 @@ def main():
     if args.test or args.calibrate:
         sys.exit(check_setup(config, uploader, fingerprint, stop, recalibrate=args.calibrate))
 
-    run_node(config, uploader, fingerprint, stop)
+    if p25:
+        from p25 import run     # not in every install, see update.sh
+        run(config, uploader, fingerprint, stop)
+    else:
+        run_node(config, uploader, fingerprint, stop)
     log.info("Node stopped")
 
 

@@ -5,7 +5,7 @@ from typing import Optional
 
 import yaml
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 
 # Channel width and audio rate used by rtl_fm. 16 kHz fits one narrowband FM or
 # airband AM channel and is also the rate the server transcribes at. Calibration
@@ -41,10 +41,42 @@ class ServerConfig:
 
 
 @dataclass
+class RadioConfig:
+    mode: str = 'analog'                # or 'p25'
+    system_id: Optional[str] = None     # a radio system the server knows
+    system: Optional[dict] = None       # or one typed in during setup
+
+
+@dataclass
 class Config:
     server: ServerConfig
     node: NodeConfig
     email: Optional[str] = None
+    radio: RadioConfig = field(default_factory=RadioConfig)
+
+
+def load_radio(raw: dict) -> RadioConfig:
+    """The radio section. Configs from before P25 have none and are analog."""
+    if not isinstance(raw, dict):
+        raise ValueError("radio must be a section with a mode")
+    mode = str(raw.get('mode') or 'analog').lower()
+    if mode == 'analog':
+        return RadioConfig()
+    if mode != 'p25':
+        raise ValueError("radio.mode must be analog or p25")
+    if raw.get('system_id'):
+        return RadioConfig(mode, system_id=str(raw['system_id']))
+    system = raw.get('system')
+    try:
+        return RadioConfig(mode, system={
+            'name': str(system['name']),
+            'county': str(system.get('county') or ''),
+            'state': str(system['state']),
+            'control_channels': [round(float(mhz) * 1e6) for mhz in system['control_channels']],
+        })
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise ValueError("radio needs a system_id, or a system with name, state and control_channels "
+                         "in MHz. Run: sudo scannerintel-node --setup") from None
 
 
 def load_config(path: Optional[str] = None) -> Config:
@@ -101,7 +133,7 @@ def load_config(path: Optional[str] = None) -> Config:
     if email is not None and not isinstance(email, str):
         raise ValueError("email must be a string")
 
-    return Config(server=server, node=node, email=email)
+    return Config(server=server, node=node, email=email, radio=load_radio(raw.get('radio') or {}))
 
 
 # ---------------------------------------------------------------------------
